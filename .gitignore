@@ -2,6 +2,7 @@ node_modules
 package.json
 package-lock.json
 bun.lock
+office-manager/harness/node_modules
 
 # Secrets — never commit these
 opencode.json

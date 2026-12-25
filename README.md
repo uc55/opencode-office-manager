@@ -29,12 +29,16 @@ cli.json           TUI keybinds and appearance (no secrets)
 
 ## Office Manager plugin
 
-The plugin in `office-manager/` watches parallel subagent batches and delivers one
-consolidated conclusion per batch. Run its mock test suite:
+The plugin in `office-manager/` watches parallel batch of specialist subagents and
+delivers one consolidated conclusion per batch. Run its test suite:
 
 ```powershell
-Copy-Item office-manager/index.js <harness-dir>/index.js -Force
-node <harness-dir>/test.mjs
+node office-manager/harness/test.mjs
 ```
+
+The harness (`office-manager/harness/`) simulates the OpenCode V2 plugin context
+(sessions, events, storage, model registry, command registration) and drives the
+plugin end-to-end: incremental analysis, final delivery, reload recovery, model
+scoping, late reports, and failure fallback. 25 tests.
 
 See `CHEATSHEET.md` for full option documentation.
