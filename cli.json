@@ -1,0 +1,70 @@
+{
+  "$schema": "https://opencode.ai/v2/cli.json",
+  "plugins": ["@max10240/opencode-plugin-unicorn@latest"],
+  "animations": true,
+  "theme": {
+    "mode": "dark",
+    "name": "vercel"
+  },
+  "session": {
+    "scrollbar": true,
+    "thinking": "hide",
+    "markdown": "rendered",
+    "grouping": "auto",
+    "permissions": "prompt"
+  },
+  "tabs": {
+    "indicators": "status"
+  },
+  "attention": {
+    "notifications": true
+  },
+  "terminal": {
+    "copy": "manual"
+  },
+  "debug": {
+    "devtools": false
+  },
+  "keybinds": {
+    "leader": "ctrl+x",
+    "command.palette.show": "ctrl+p",
+    "prompt.editor": "ctrl+e",
+    "session.sidebar.toggle": "ctrl+x b",
+    "session.new": "ctrl+x n",
+    "session.list": "ctrl+x l",
+    "model.list": "ctrl+x m",
+    "agent.list": "ctrl+x a",
+    "session.compact": "ctrl+x c",
+    "messages.copy": "ctrl+x y",
+    "session.undo": "ctrl+x u",
+    "session.redo": "ctrl+x r",
+    "prompt.queue": "ctrl+x return",
+    "input.submit": "return",
+    "input.newline": ["shift+enter", "ctrl+return", "alt+return", "ctrl+j"],
+    "input.clear": "ctrl+c",
+    "input.paste": "ctrl+v",
+    "input.move.left": "left",
+    "input.move.right": "right",
+    "input.move.up": "up",
+    "input.move.down": "down",
+    "input.line.home": "ctrl+a",
+    "input.line.end": "ctrl+e",
+    "input.delete.line": "ctrl+shift+d",
+    "input.delete.to.line.end": "ctrl+k",
+    "input.delete.to.line.start": "ctrl+u",
+    "input.backspace": "backspace",
+    "input.delete": "ctrl+d",
+    "input.undo": "ctrl+-",
+    "input.redo": "ctrl+.",
+    "input.word.forward": "alt+f",
+    "input.word.backward": "alt+b",
+    "input.delete.word.forward": "alt+d",
+    "input.delete.word.backward": "ctrl+w",
+    "input.select.all": "super+a",
+    "prompt.history.previous": "up",
+    "prompt.history.next": "down",
+    "session.interrupt": "escape",
+    "session.rename": "ctrl+r",
+    "session.background": "ctrl+b"
+  }
+}

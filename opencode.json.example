@@ -1,0 +1,73 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "gateway/qwen3.8-27b",
+  "share": "disabled",
+  "provider": {
+    "gateway": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Dataman LLM",
+      "options": {
+        "baseURL": "https://YOUR-GATEWAY-BASE-URL/v1",
+        "apiKey": "YOUR_API_KEY_HERE"
+      },
+      "models": {
+        "qwen3.8-27b": {
+          "name": "Qwen 3.8 27B (fast)",
+          "tool_call": true,
+          "attachment": true,
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "compatibility": {
+            "reasoningField": "reasoning"
+          },
+          "limit": {
+            "context": 240000,
+            "output": 16384
+          }
+        },
+        "qwen3.8-27b-think": {
+          "name": "Qwen 3.8 27B (thinking)",
+          "tool_call": true,
+          "attachment": true,
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "compatibility": {
+            "reasoningField": "reasoning"
+          },
+          "limit": {
+            "context": 240000,
+            "output": 16384
+          }
+        }
+      }
+    }
+  },
+  "plugins": [
+    "@max10240/opencode-plugin-unicorn@latest",
+    {
+      "package": "C:/Users/USERNAME/.config/opencode/office-manager",
+      "options": {
+        "watchedAgents": [
+          "code-reviewer",
+          "test-automator",
+          "performance-engineer",
+          "debugger",
+          "architect-reviewer"
+        ],
+        "minChildren": 2,
+        "settleMs": 1500,
+        "maxReportChars": 24000,
+        "managerTimeoutMs": 900000,
+        "modelAliases": {
+          "flash": "opencode/deepseek-v4.1-flash-free",
+          "dataman": "gateway/qwen3.8-27b",
+          "think": "gateway/qwen3.8-27b-think"
+        }
+      }
+    }
+  ]
+}
