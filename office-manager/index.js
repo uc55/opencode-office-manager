@@ -107,7 +107,6 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
   let commandRegistration = null
   let stateReady = false
   let persistChain = Promise.resolve()
-  let persistEpoch = 0
 
   const runtime = {
     stop: async () => {
@@ -1207,7 +1206,8 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
       })
     }
     const late = [...lateChildren.values()].map((entry) => ({ ...entry }))
-    return { version: 2, savedAt: Date.now(), epoch: ++persistEpoch, batches: batchList, lateChildren: late }
+    const reg = sharedRegistry()
+    return { version: 2, savedAt: Date.now(), epoch: ++reg.epoch, batches: batchList, lateChildren: late }
   }
 
   function storageAvailable() {
@@ -1227,9 +1227,14 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
     const storage = ctx.storage
     persistChain = persistChain
       .then(async () => {
+        // Write-side epoch guard: if a newer runtime has already written a
+        // higher-epoch snapshot (or removed the key), do not clobber it.
+        const current = await storage.get(STATE_STORAGE_KEY)
         if (stateIsEmpty(snapshot) && typeof storage.remove === "function") {
+          if (current && (current.epoch ?? 0) > snapshot.epoch) return
           await storage.remove(STATE_STORAGE_KEY)
         } else {
+          if (current && (current.epoch ?? 0) > snapshot.epoch) return
           await storage.set(STATE_STORAGE_KEY, snapshot)
         }
       })
@@ -1244,7 +1249,13 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
     const storage = ctx?.storage
     if (storageAvailable()) {
       try {
-        if (stateIsEmpty(snapshot)) {
+        // Write-side epoch guard: the old runtime is the authoritative writer
+        // during the stop window, but a concurrent new runtime (started by a
+        // double hot-reload) may have already written a higher-epoch snapshot.
+        const current = await storage.get(STATE_STORAGE_KEY)
+        if (current && (current.epoch ?? 0) > snapshot.epoch) {
+          warn(`stale final persist skipped (stored epoch ${current.epoch} > ${snapshot.epoch})`)
+        } else if (stateIsEmpty(snapshot)) {
           if (typeof storage.remove === "function") await storage.remove(STATE_STORAGE_KEY)
         } else {
           await storage.set(STATE_STORAGE_KEY, snapshot)
@@ -1275,6 +1286,15 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
       if (!saved || (handoff.epoch ?? 0) > (saved.epoch ?? 0) || ((handoff.epoch ?? 0) === (saved.epoch ?? 0) && (handoff.savedAt ?? 0) > (saved.savedAt ?? 0))) {
         saved = handoff
       }
+    }
+
+    // Initialize the shared registry epoch from the restored snapshot so the
+    // new runtime's first write is strictly higher than the old runtime's
+    // last write. Without this, the epoch resets to 0 and the write-side
+    // guard would reject every write from the new runtime.
+    const reg = sharedRegistry()
+    if (saved && typeof saved.epoch === "number" && saved.epoch > reg.epoch) {
+      reg.epoch = saved.epoch
     }
 
     if (storageAvailable()) {
@@ -1452,7 +1472,6 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
       }
       const outcome = typeof info.outcome === "string" ? info.outcome : ""
       if (outcome !== "succeeded" && outcome !== "failed" && outcome !== "interrupted") continue
-      lateChildren.delete(late.childID)
       const type =
         outcome === "succeeded"
           ? "session.execution.succeeded"
@@ -1469,7 +1488,10 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
         report: "",
       }
       const item = await collectReport(record, type)
+      // Delete only after delivery succeeds, matching the event-path pattern.
+      // If either throws, the entry stays so a later recovery pass can retry.
       await deliverLateReport(late, item)
+      lateChildren.delete(late.childID)
       void persistState()
     }
   }
@@ -1622,6 +1644,7 @@ function sharedRegistry() {
   if (!registry || typeof registry !== "object") registry = {}
   if (!("current" in registry)) registry.current = null
   if (!("lastState" in registry)) registry.lastState = null
+  if (!("epoch" in registry) || typeof registry.epoch !== "number") registry.epoch = 0
   if (!(registry.pendingManagerModels instanceof Map)) registry.pendingManagerModels = new Map()
   globalThis[RUNTIME_REGISTRY] = registry
   return registry
