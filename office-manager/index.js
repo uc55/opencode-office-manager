@@ -377,16 +377,23 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
       const record = batch.children.get(sessionID)
       if (!record || record.reported) return
 
-      const status =
-        type === "session.execution.succeeded" ? "succeeded" : type === "session.execution.failed" ? "failed" : "interrupted"
-      // Collect before mutating the persisted record, so an unload during the
-      // read leaves the child unreported and recoverable from its outcome.
-      const draft = { ...record, status, error: data.error }
-      const item = await collectReport(draft, type)
-      if (batch.closed || stopped || record.reported) return
-
+      // Claim the report before any await so a duplicate or replayed end event
+      // (real OpenCode emits one per busy period, and server restarts can
+      // re-deliver terminal events) is ignored instead of being collected twice.
       record.reported = true
       batch.active.delete(sessionID)
+
+      const status =
+        type === "session.execution.succeeded" ? "succeeded" : type === "session.execution.failed" ? "failed" : "interrupted"
+      const draft = { ...record, status, error: data.error }
+      const item = await collectReport(draft, type)
+      if (batch.closed || stopped) {
+        // Unload in flight: keep the report recoverable from the child's outcome.
+        record.reported = false
+        batch.active.add(sessionID)
+        return
+      }
+
       record.status = status
       record.error = data.error
       record.title = item.title
@@ -657,6 +664,7 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
             closeBatch(batch, "analysis failed; fallback delivered")
             break
           }
+          // A failed progress ask is not fatal: the next report gets a fresh ask.
           batch.processed.add(item.childID)
           batch.inFlight = null
           void persistState()
@@ -839,7 +847,14 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
 
   async function settleManagerSuccess(sessionID, waiter) {
     try {
-      const text = await readManagerReply(sessionID)
+      const text = (await readManagerReply(sessionID)).trim()
+      // A "successful" turn that produced no assistant text (e.g. the model
+      // refused or the provider returned an empty completion) is a failure, not
+      // a valid reply: let the batch fall back to raw reports.
+      if (!text) {
+        waiter.settle({ ok: false, error: "Office Manager returned an empty reply" })
+        return
+      }
       waiter.settle({ ok: true, text })
     } catch (error) {
       waiter.settle({ ok: false, error: `Could not read Office Manager reply: ${describe(error)}` })
@@ -851,6 +866,7 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
       const messages = await ctx.session.context({ sessionID })
       const text = extractLastAssistantText(messages)
       if (text) return text
+      if (stopped) return ""
       if (attempt < 2) await sleep(200)
     }
     return ""

@@ -284,6 +284,13 @@ function createHarness({
     push({ type: "session.deleted", data: { sessionID } })
   }
 
+  /** Emit a terminal event without touching session state (for replay/duplicate tests). */
+  function emitEnd(sessionID, type = "succeeded") {
+    if (type === "failed") push({ type: "session.execution.failed", data: { sessionID, error: { message: "replayed" } } })
+    else if (type === "interrupted") push({ type: "session.execution.interrupted", data: { sessionID, reason: "replayed" } })
+    else push({ type: "session.execution.succeeded", data: { sessionID } })
+  }
+
   function managerPrompts() {
     return promptLog.filter((entry) => sessions.get(entry.sessionID)?.agent === "office-manager")
   }
@@ -310,6 +317,7 @@ function createHarness({
     spawnChild,
     finishChild,
     deleteSession,
+    emitEnd,
     managerPrompts,
     parentPrompts,
     invokeTeamCommand,
@@ -724,13 +732,24 @@ async function testTeamCommandAliasesAndFuzzy() {
       ["muse-ember", "opencode/muse-ember-1.1-free"],
       ["hy4", "opencode/hy4-flash-free"],
     ]
+    const results = []
     for (const [text, expected] of cases) {
       const p = h.createParent("build", `Alias ${text}`)
       await h.invokeTeamCommand(p.id, text)
-      await until(() => h.createdManagers.some((manager) => manager.metadata?.officeManager?.parentID === p.id), `alias ${text}`)
-      return h.createdManagers.find((manager) => manager.metadata?.officeManager?.parentID === p.id).model
+      await until(
+        () => h.createdManagers.some((manager) => manager.metadata?.officeManager?.parentID === p.id),
+        `alias ${text}`,
+      )
+      results.push([text, h.createdManagers.find((manager) => manager.metadata?.officeManager?.parentID === p.id).model])
     }
-    assert.fail("expected at least one alias case")
+    assert.equal(results.length, cases.length, "every alias case must be exercised")
+    for (const [text, model, expected] of results.map(([t, m], i) => [t, m, cases[i][1]])) {
+      assert.equal(modelToStringOf(model), expected, `alias ${text} resolved to wrong model`)
+    }
+    function modelToStringOf(model) {
+      return model.variant ? `${model.providerID}/${model.id}#${model.variant}` : `${model.providerID}/${model.id}`
+    }
+    console.log("PASS /ag_team aliases (flash, flash#max, dataman) and unique ids/prefixes resolve")
   } finally {
     await cleanup()
   }
@@ -1357,6 +1376,123 @@ async function testStaleDeletionRecoversRealReport() {
   }
 }
 
+async function testDuplicateEndEventDoesNotStallOrDuplicate() {
+  const h = createHarness({
+    options: { settleMs: 25 },
+    managerBehavior: ({ respond, input }) =>
+      respond(input.text.includes("FINAL REPORT RECEIVED") ? finalMarkdown("DUPLICATE END FINAL") : "Running analysis."),
+  })
+  const cleanup = await h.start()
+  try {
+    const parent = h.createParent("build", "Duplicate end")
+    const a = h.spawnChild(parent.id, "code-reviewer", "Review A")
+    const b = h.spawnChild(parent.id, "debugger", "Debug B")
+    h.finishChild(a.id, "REPORT A DUP")
+    // Real OpenCode emits one terminal event per busy period, and restarts can
+    // replay them: push A's success event a second time.
+    h.emitEnd(a.id, "succeeded")
+    h.finishChild(b.id, "REPORT B DUP")
+    await until(() => finalDeliveries(h, parent.id).length === 1, "final despite duplicate end event")
+    const prompts = h.managerPrompts().map((entry) => entry.text).join("\n")
+    // A's report may legitimately appear in more than two prompts (e.g. if it
+    // arrives during B's final settle window), but it must never be processed
+    // as a separate third report: no prompt may claim more reports exist.
+    assert.doesNotMatch(prompts, /Report [3-9] of /, "duplicate end event must not create a phantom third report")
+    assert.equal(finalDeliveries(h, parent.id).length, 1, "exactly one final delivery")
+    console.log("PASS a replayed duplicate end event is ignored: no stall, no phantom report")
+  } finally {
+    await cleanup()
+  }
+}
+
+async function testManagerInterruptedFallsBack() {
+  const h = createHarness({
+    options: { settleMs: 25 },
+    managerBehavior: ({ respond, input }) => {
+      if (input.text.includes("Your previous reply was not a FINAL CONCLUSION")) {
+        respond("   ")
+        return
+      }
+      if (input.text.includes("FINAL REPORT RECEIVED")) {
+        respond("   ")
+        return
+      }
+      respond("Running analysis.")
+    },
+  })
+  const cleanup = await h.start()
+  try {
+    const parent = h.createParent("build", "Manager interrupted")
+    const a = h.spawnChild(parent.id, "code-reviewer", "Review A")
+    const b = h.spawnChild(parent.id, "debugger", "Debug B")
+    h.finishChild(a.id, "A INTERRUPT BODY")
+    h.finishChild(b.id, "B INTERRUPT BODY")
+    await until(() => finalDeliveries(h, parent.id, "fallback").length === 1, "fallback after manager interrupt")
+    const fallback = finalDeliveries(h, parent.id, "fallback")[0]
+    assert.match(fallback.text, /\[Office Manager - analysis unavailable\]/)
+    assert.match(fallback.text, /A INTERRUPT BODY/)
+    assert.equal(finalDeliveries(h, parent.id, "final").length, 0, "no final conclusion delivered")
+    const prompts = h.managerPrompts().map((entry) => entry.text).join("\n")
+    assert.match(prompts, /Your previous reply was not a FINAL CONCLUSION/, "one corrective re-ask was made")
+    console.log("PASS a misfired Office Manager final ask is corrected once, then falls back to raw reports")
+  } finally {
+    await cleanup()
+  }
+}
+
+async function testEmptyConclusionFallsBack() {
+  const h = createHarness({
+    options: { settleMs: 25 },
+    managerBehavior: ({ respond, input }) => {
+      if (input.text.includes("FINAL REPORT RECEIVED")) {
+        respond("   ")
+      } else {
+        respond("Running analysis.")
+      }
+    },
+  })
+  const cleanup = await h.start()
+  try {
+    const parent = h.createParent("build", "Empty conclusion")
+    const a = h.spawnChild(parent.id, "code-reviewer", "Review A")
+    const b = h.spawnChild(parent.id, "debugger", "Debug B")
+    h.finishChild(a.id, "A EMPTY BODY")
+    h.finishChild(b.id, "B EMPTY BODY")
+    await until(() => finalDeliveries(h, parent.id, "fallback").length === 1, "fallback after empty conclusion")
+    const fallback = finalDeliveries(h, parent.id, "fallback")[0]
+    assert.match(fallback.text, /did not return a formatted FINAL CONCLUSION|empty or invalid conclusion/)
+    assert.match(fallback.text, /A EMPTY BODY/)
+    assert.equal(finalDeliveries(h, parent.id, "final").length, 0)
+    console.log("PASS a blank FINAL CONCLUSION reply falls back to raw reports")
+  } finally {
+    await cleanup()
+  }
+}
+
+async function testWatchedAgentsAllMode() {
+  const h = createHarness({
+    options: { settleMs: 25, watchedAgents: "*" },
+    managerBehavior: ({ respond, input }) =>
+      respond(input.text.includes("FINAL REPORT RECEIVED") ? finalMarkdown("WILD FINAL") : "Running analysis."),
+  })
+  const cleanup = await h.start()
+  try {
+    const parent = h.createParent("build", "Watch all")
+    const x = h.spawnChild(parent.id, "custom-rogue-x", "Rogue X")
+    const y = h.spawnChild(parent.id, "custom-rogue-y", "Rogue Y")
+    h.finishChild(x.id, "ROGUE X REPORT")
+    h.finishChild(y.id, "ROGUE Y REPORT")
+    await until(() => finalDeliveries(h, parent.id).length === 1, "final for unlisted agents in * mode")
+    const prompts = h.managerPrompts().map((entry) => entry.text).join("\n")
+    assert.match(prompts, /ROGUE X REPORT/)
+    assert.match(prompts, /ROGUE Y REPORT/)
+    assert.equal(h.createdManagers.length, 1)
+    console.log("PASS watchedAgents: * tracks non-default agents and still consolidates")
+  } finally {
+    await cleanup()
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Run all tests
 // ---------------------------------------------------------------------------
@@ -1386,4 +1522,8 @@ await testLateReportSurvivesReload()
 await testSingleChildGraceCatchesLateSibling()
 await testDoubleDashKeepsLiteralModelFlagInTask()
 await testStaleDeletionRecoversRealReport()
+await testDuplicateEndEventDoesNotStallOrDuplicate()
+await testManagerInterruptedFallsBack()
+await testEmptyConclusionFallsBack()
+await testWatchedAgentsAllMode()
 console.log("\nALL TESTS PASSED")
