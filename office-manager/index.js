@@ -1799,6 +1799,8 @@ function buildTeamPrompt(task, model, options = {}) {
     "- Do not analyze, summarize, or repeat individual subagent reports yourself.",
     "- The Office Manager plugin reads each report as it arrives, analyzes it in the background, and delivers one `[Office Manager - final conclusion]` message to this session after the known subagents finish. If an updated conclusion for the same batch arrives later, treat it as superseding the earlier one.",
     "- Wait for that message, then present its consolidated conclusion to me as the final answer for this batch.",
+    "",
+    "Status: while the batch is in flight you are running the specialist subagents plus one hidden Office Manager analyst (3 agents total). The TUI may show only the subagent count; the manager is tracked by the plugin and does not appear as a separate subagent. Reports arrive incrementally — the manager analyzes each as it lands. The final conclusion arrives only after the last known subagent finishes.",
   )
   return lines.join("\n")
 }
