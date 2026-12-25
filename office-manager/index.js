@@ -401,6 +401,10 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
       batch.queue.push(item)
       log(`batch ${batch.shortID}: received ${record.agent} report (${status})`)
       void persistState()
+      // Notify the parent that a report landed and the manager is analyzing it.
+      void deliverStatus(batch, item).catch((error) =>
+        warn(`batch ${batch.shortID}: status delivery failed: ${describe(error)}`),
+      )
       startBatchProcessing(batch)
       return
     }
@@ -972,6 +976,43 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
         text.includes(batch.batchID) &&
         text.includes(`conclusion v${conclusion.version})`)
       )
+    })
+  }
+
+  async function deliverStatus(batch, item) {
+    const total = batch.children.size
+    // Count every child that is not still actively running (includes the
+    // report just collected plus any that finished earlier and are queued
+    // or already processed).
+    const done = total - batch.active.size
+    const remaining = batch.active.size
+    const parts = [
+      "[Office Manager - status]",
+      "",
+      `${done}/${total} report(s) in (${item.agent} just finished). Office Manager is analyzing. ${remaining} subagent(s) still running.`,
+    ]
+    if (batch.managerID) {
+      parts.push(`(The Office Manager analyst is active on this batch.)`)
+    }
+    parts.push(
+      "",
+      "---",
+      `(Automated status from the Office Manager plugin. Do not analyze or summarize — just acknowledge if you wish. The final conclusion arrives after all known subagents finish.)`,
+    )
+    await ctx.session.prompt({
+      sessionID: batch.parentID,
+      text: parts.join("\n"),
+      delivery: "queue",
+      metadata: {
+        officeManager: {
+          kind: "status",
+          batch: batch.batchID,
+          done,
+          total,
+          remaining,
+          agent: item.agent,
+        },
+      },
     })
   }
 

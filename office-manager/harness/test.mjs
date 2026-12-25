@@ -376,7 +376,11 @@ async function testTwoSubagentsIncremental() {
     assert.match(progress, /Report 1 of 2/)
     assert.match(progress, /Still pending: 1 running, 0 queued/)
     assert.match(progress, /CODE-REVIEWER REPORT: Foo\.java:42/)
-    assert.equal(h.parentPrompts(parent.id).length, 0, "no early delivery to parent")
+    assert.equal(
+      h.parentPrompts(parent.id).filter((entry) => entry.metadata?.officeManager?.kind !== "status").length,
+      0,
+      "no early final/fallback delivery to parent (status notifications are OK)",
+    )
 
     await until(
       () => h.createdManagers.length === 1 && h.sessions.get(h.createdManagers[0].id).messages.length >= 2,
@@ -394,8 +398,11 @@ async function testTwoSubagentsIncremental() {
     assert.match(finalPrompt, /TEST-AUTOMATOR REPORT: missing FooTest/)
     assert.doesNotMatch(finalPrompt, /outdated/)
 
-    await until(() => h.parentPrompts(parent.id).length === 1, "final delivery to parent")
-    const delivery = h.parentPrompts(parent.id)[0]
+    await until(
+      () => h.parentPrompts(parent.id).some((entry) => entry.metadata?.officeManager?.kind === "final"),
+      "final delivery to parent",
+    )
+    const delivery = h.parentPrompts(parent.id).find((entry) => entry.metadata?.officeManager?.kind === "final")
     assert.equal(delivery.delivery, "queue")
     assert.equal(delivery.metadata.officeManager.kind, "final")
     assert.equal(delivery.metadata.officeManager.reports, 2)
@@ -426,13 +433,20 @@ async function testSingleChildSkipped() {
     h.finishChild(a.id, "CODE-REVIEWER REPORT: only one subagent.")
     await sleep(120)
     assert.equal(h.createdManagers.length, 0, "no manager for a single subagent")
-    assert.equal(h.parentPrompts(parent.id).length, 0, "no extra message for single subagent")
+    assert.equal(
+      h.parentPrompts(parent.id).filter((entry) => entry.metadata?.officeManager?.kind !== "status").length,
+      0,
+      "no final/fallback for a single subagent (status notification is OK)",
+    )
 
     const b = h.spawnChild(parent.id, "code-reviewer", "Review two A")
     const c = h.spawnChild(parent.id, "debugger", "Debug two B")
     h.finishChild(b.id, "B report")
     h.finishChild(c.id, "C report")
-    await until(() => h.parentPrompts(parent.id).length === 1, "new batch final delivery")
+    await until(
+      () => h.parentPrompts(parent.id).some((entry) => entry.metadata?.officeManager?.kind === "final"),
+      "new batch final delivery",
+    )
     assert.equal(h.createdManagers.length, 1)
     console.log("PASS single child skipped, next multi-child batch still managed")
   } finally {
@@ -474,12 +488,19 @@ async function testLateSiblingRevision() {
     const revised = h.managerPrompts()[2].text
     assert.match(revised, /outdated/i)
     assert.match(revised, /Report D\./)
-    assert.equal(h.parentPrompts(parent.id).length, 0, "old conclusion must not reach parent")
+    assert.equal(
+      h.parentPrompts(parent.id).filter((entry) => entry.metadata?.officeManager?.kind === "final").length,
+      0,
+      "old conclusion must not reach parent (status notifications are OK)",
+    )
 
     heldResponds[1].respond(finalMarkdown("NEW CONCLUSION including A, B and D"))
 
-    await until(() => h.parentPrompts(parent.id).length === 1, "revised delivery")
-    const delivery = h.parentPrompts(parent.id)[0].text
+    await until(
+      () => h.parentPrompts(parent.id).some((entry) => entry.metadata?.officeManager?.kind === "final"),
+      "revised delivery",
+    )
+    const delivery = h.parentPrompts(parent.id).find((entry) => entry.metadata?.officeManager?.kind === "final").text
     assert.match(delivery, /NEW CONCLUSION including A, B and D/)
     console.log("PASS late sibling triggers a revised final conclusion")
   } finally {
@@ -499,8 +520,11 @@ async function testManagerFailureFallback() {
     const b = h.spawnChild(parent.id, "debugger", "Debug task")
     h.finishChild(a.id, "A REPORT BODY alpha")
     h.finishChild(b.id, "B REPORT BODY beta")
-    await until(() => h.parentPrompts(parent.id).length === 1, "fallback delivery")
-    const delivery = h.parentPrompts(parent.id)[0]
+    await until(
+      () => h.parentPrompts(parent.id).some((entry) => entry.metadata?.officeManager?.kind === "fallback"),
+      "fallback delivery",
+    )
+    const delivery = h.parentPrompts(parent.id).find((entry) => entry.metadata?.officeManager?.kind === "fallback")
     assert.match(delivery.text, /\[Office Manager - analysis unavailable\]/)
     assert.match(delivery.text, /gateway timeout/)
     assert.match(delivery.text, /A REPORT BODY alpha/)
@@ -531,7 +555,10 @@ async function testFailedChildPlaceholder() {
     assert.match(h.managerPrompts()[0].text, /Partial review output\./)
     assert.match(h.managerPrompts()[1].text, /Outcome: interrupted/)
     assert.match(h.managerPrompts()[1].text, /interrupted before finishing/)
-    await until(() => h.parentPrompts(parent.id).length === 1, "delivery after failed/interrupted child")
+    await until(
+      () => h.parentPrompts(parent.id).some((entry) => entry.metadata?.officeManager?.kind === "final"),
+      "delivery after failed/interrupted child",
+    )
     console.log("PASS failed and interrupted child reports are still forwarded")
   } finally {
     await cleanup()
@@ -553,10 +580,17 @@ async function testDuplicateInstancesGuarded() {
     h.finishChild(a.id, "A report dup")
     h.finishChild(b.id, "B report dup")
     await until(() => h.managerPrompts().length === 1, "only one progress prompt")
-    await until(() => h.parentPrompts(parent.id).length === 1, "only one final delivery")
+    await until(
+      () => h.parentPrompts(parent.id).some((entry) => entry.metadata?.officeManager?.kind === "final"),
+      "only one final delivery",
+    )
     assert.equal(h.createdManagers.length, 1, "duplicate instances must not create duplicate managers")
     assert.equal(h.managerPrompts().length, 2, "only one manager conversation (progress + final)")
-    assert.equal(h.parentPrompts(parent.id).length, 1, "only one delivery")
+    assert.equal(
+      h.parentPrompts(parent.id).filter((entry) => entry.metadata?.officeManager?.kind === "final").length,
+      1,
+      "only one final delivery (status notifications are OK)",
+    )
     console.log("PASS duplicate plugin instances are collapsed per location")
   } finally {
     await cleanup2()
@@ -618,7 +652,11 @@ async function testParentDeletedClosesBatch() {
     h.deleteSession(parent.id)
     h.finishChild(b.id, "B report should be dropped")
     await sleep(80)
-    assert.equal(h.parentPrompts(parent.id).length, 0, "no delivery to deleted parent")
+    assert.equal(
+      h.parentPrompts(parent.id).filter((entry) => entry.metadata?.officeManager?.kind !== "status").length,
+      0,
+      "no final/fallback delivery to deleted parent (status notifications are OK)",
+    )
     console.log("PASS parent deletion closes the batch")
   } finally {
     await cleanup()
@@ -647,8 +685,12 @@ async function testTeamCommandModelOverride() {
     h.finishChild(b.id, "B plugin report")
     await until(() => h.createdManagers.length === 1, "manager created with override")
     assert.deepEqual(h.createdManagers[0].model, { providerID: "opencode", id: "deepseek-v4.1-flash-free" })
-    await until(() => h.parentPrompts(parent.id).length === 2, "final delivered")
-    assert.match(h.parentPrompts(parent.id)[1].text, /FINAL with flash/)
+    await until(
+      () => h.parentPrompts(parent.id).some((entry) => entry.metadata?.officeManager?.kind === "final"),
+      "final delivered",
+    )
+    const finalEntry = h.parentPrompts(parent.id).find((entry) => entry.metadata?.officeManager?.kind === "final")
+    assert.match(finalEntry.text, /FINAL with flash/)
     console.log("PASS /ag_team --model selects Office Manager model and strips the flag")
   } finally {
     await cleanup()
@@ -676,7 +718,10 @@ async function testTeamCommandDefaultAndReset() {
     h.finishChild(b.id, "First B")
     await until(() => h.createdManagers.length === 1, "manager created")
     assert.deepEqual(h.createdManagers[0].model, { providerID: "gateway", id: "qwen3.8-27b", variant: "think" })
-    await until(() => h.parentPrompts(parent.id).length === 3, "final delivered")
+    await until(
+      () => h.parentPrompts(parent.id).some((entry) => entry.metadata?.officeManager?.kind === "final"),
+      "final delivered",
+    )
     console.log("PASS /ag_team without --model inherits parent model; unique id + variant resolves")
   } finally {
     await cleanup()
@@ -831,8 +876,11 @@ async function testReloadMidBatchRecoversAndDelivers() {
     h1.finishChild(b.id, "Report B after reload.", "succeeded", { emit: false })
 
     await h2.start()
-    await until(() => h2.parentPrompts(parent.id).length === 1, "final delivery after reload")
-    const delivery = h2.parentPrompts(parent.id)[0]
+    await until(
+      () => h2.parentPrompts(parent.id).some((entry) => entry.metadata?.officeManager?.kind === "final"),
+      "final delivery after reload",
+    )
+    const delivery = h2.parentPrompts(parent.id).find((entry) => entry.metadata?.officeManager?.kind === "final")
     assert.match(delivery.text, /RECOVERED FINAL CONCLUSION/)
     assert.equal(h2.createdManagers.length, 0, "restored batch reuses the existing Office Manager session")
     assert.equal(h2.managerPrompts().length, 1, "only the final prompt was sent by the new runtime")
@@ -975,9 +1023,17 @@ async function testPendingModelChoiceSurvivesRestart() {
     h2.finishChild(a.id, "A module")
     h2.finishChild(b.id, "B module")
     await h2.start()
-    await until(() => h2.createdManagers.length === 1 && h2.parentPrompts(parent.id).length === 1, "final after restart")
+    await until(
+      () =>
+        h2.createdManagers.length === 1 &&
+        h2.parentPrompts(parent.id).some((entry) => entry.metadata?.officeManager?.kind === "final"),
+      "final after restart",
+    )
     assert.deepEqual(h2.createdManagers[0].model, { providerID: "opencode", id: "deepseek-v4.1-flash-free" })
-    assert.match(h2.parentPrompts(parent.id)[0].text, /FLASH FINAL/)
+    assert.match(
+      h2.parentPrompts(parent.id).find((entry) => entry.metadata?.officeManager?.kind === "final").text,
+      /FLASH FINAL/,
+    )
     console.log("PASS /ag_team --model choice survives a server restart before the manager starts")
   } finally {
     try {
@@ -1493,6 +1549,54 @@ async function testWatchedAgentsAllMode() {
   }
 }
 
+async function testStatusNotifications() {
+  const h = createHarness({
+    options: { settleMs: 25 },
+    managerBehavior: ({ respond, input }) =>
+      respond(input.text.includes("FINAL REPORT RECEIVED") ? finalMarkdown("STATUS TEST FINAL") : "Running analysis."),
+  })
+  const cleanup = await h.start()
+  try {
+    const parent = h.createParent("build", "Status notifications")
+    const a = h.spawnChild(parent.id, "code-reviewer", "Review A")
+    const b = h.spawnChild(parent.id, "debugger", "Debug B")
+    h.finishChild(a.id, "A STATUS REPORT")
+    h.finishChild(b.id, "B STATUS REPORT")
+    await until(() => finalDeliveries(h, parent.id).length === 1, "final after status notifications")
+
+    // Collect all parent prompts and filter for status messages
+    const statuses = h.parentPrompts(parent.id).filter((entry) => entry.metadata?.officeManager?.kind === "status")
+    assert.equal(statuses.length, 2, "one status notification per report")
+
+    // First status: 1/2, code-reviewer, 1 remaining
+    assert.match(statuses[0].text, /1\/2 report/)
+    assert.match(statuses[0].text, /code-reviewer/)
+    assert.match(statuses[0].text, /1 subagent\(s\) still running/)
+    assert.match(statuses[0].text, /Office Manager is analyzing/)
+
+    // Second status: 2/2, debugger, 0 remaining
+    assert.match(statuses[1].text, /2\/2 report/)
+    assert.match(statuses[1].text, /debugger/)
+    assert.match(statuses[1].text, /0 subagent\(s\) still running/)
+
+    // Status messages must not interfere with the final delivery
+    const final = finalDeliveries(h, parent.id)[0]
+    assert.match(final.text, /STATUS TEST FINAL/)
+    assert.equal(finalDeliveries(h, parent.id).length, 1, "exactly one final")
+
+    // The status kind must be distinguishable from final and fallback
+    for (const s of statuses) {
+      assert.equal(s.metadata.officeManager.kind, "status")
+      assert.ok(s.metadata.officeManager.done >= 1)
+      assert.ok(s.metadata.officeManager.total >= 2)
+      assert.ok(s.metadata.officeManager.remaining >= 0)
+    }
+    console.log("PASS status notifications show report count, manager activity, and remaining subagents")
+  } finally {
+    await cleanup()
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Run all tests
 // ---------------------------------------------------------------------------
@@ -1526,4 +1630,5 @@ await testDuplicateEndEventDoesNotStallOrDuplicate()
 await testManagerInterruptedFallsBack()
 await testEmptyConclusionFallsBack()
 await testWatchedAgentsAllMode()
+await testStatusNotifications()
 console.log("\nALL TESTS PASSED")
