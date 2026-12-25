@@ -107,6 +107,7 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
   let commandRegistration = null
   let stateReady = false
   let persistChain = Promise.resolve()
+  let persistEpoch = 0
 
   const runtime = {
     stop: async () => {
@@ -121,7 +122,12 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
       }
       managerWaiters.clear()
       if (batchTasks.size > 0) {
-        await Promise.race([Promise.allSettled([...batchTasks]), sleep(1000)])
+        // Wait for in-flight batch work to settle before snapshotting. No
+        // arbitrary cap: the old runtime is the authoritative writer until its
+        // final persist lands, so a stale snapshot must not overwrite the new
+        // runtime's fresher state. The epoch guard on restore is a safety net,
+        // but letting the writes finish is the primary defense.
+        await Promise.allSettled([...batchTasks])
       }
 
       // Save active batches before tearing anything down so a reload or restart
@@ -382,10 +388,15 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
       // re-deliver terminal events) is ignored instead of being collected twice.
       record.reported = true
       batch.active.delete(sessionID)
-
-      const status =
+      record.status =
         type === "session.execution.succeeded" ? "succeeded" : type === "session.execution.failed" ? "failed" : "interrupted"
-      const draft = { ...record, status, error: data.error }
+      record.error = data.error
+      // Persist the claim immediately so an unload mid-collect does not lose
+      // the report from the snapshot. The text is still unknown; the new
+      // runtime will re-collect from the child's outcome.
+      void persistState()
+
+      const draft = { ...record, status: record.status, error: data.error }
       const item = await collectReport(draft, type)
       if (batch.closed || stopped) {
         // Unload in flight: keep the report recoverable from the child's outcome.
@@ -394,12 +405,10 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
         return
       }
 
-      record.status = status
-      record.error = data.error
       record.title = item.title
       record.report = item.text
       batch.queue.push(item)
-      log(`batch ${batch.shortID}: received ${record.agent} report (${status})`)
+      log(`batch ${batch.shortID}: received ${record.agent} report (${record.status})`)
       void persistState()
       // Notify the parent that a report landed and the manager is analyzing it.
       void deliverStatus(batch, item).catch((error) =>
@@ -413,7 +422,6 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
     // instead of silently dropping its report.
     const late = lateChildren.get(sessionID)
     if (late) {
-      lateChildren.delete(sessionID)
       const status =
         type === "session.execution.succeeded" ? "succeeded" : type === "session.execution.failed" ? "failed" : "interrupted"
       const record = {
@@ -426,7 +434,11 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
         report: "",
       }
       const item = await collectReport(record, type)
+      // Remove from lateChildren only after the report is collected and
+      // delivered. If either throws, the entry stays so a replayed end event
+      // can retry instead of permanently losing the report.
       await deliverLateReport(late, item)
+      lateChildren.delete(sessionID)
       void persistState()
     }
   }
@@ -806,9 +818,11 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
       return created.id
     })().catch((error) => {
       batch.managerCreating = null
+      batchTasks.delete(batch.managerCreating)
       throw error
     })
 
+    batchTasks.add(batch.managerCreating)
     return batch.managerCreating
   }
 
@@ -1193,7 +1207,7 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
       })
     }
     const late = [...lateChildren.values()].map((entry) => ({ ...entry }))
-    return { version: 2, savedAt: Date.now(), batches: batchList, lateChildren: late }
+    return { version: 2, savedAt: Date.now(), epoch: ++persistEpoch, batches: batchList, lateChildren: late }
   }
 
   function storageAvailable() {
@@ -1255,8 +1269,12 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
     // which works even if durable storage is unavailable or scoped per location.
     const handoff = sharedRegistry().lastState
     sharedRegistry().lastState = null
-    if (handoff && typeof handoff === "object" && (!saved || (handoff.savedAt ?? 0) > (saved.savedAt ?? 0))) {
-      saved = handoff
+    if (handoff && typeof handoff === "object") {
+      // Prefer the snapshot with the higher epoch (newer runtime generation).
+      // Falls back to savedAt when epochs are equal or missing (legacy).
+      if (!saved || (handoff.epoch ?? 0) > (saved.epoch ?? 0) || ((handoff.epoch ?? 0) === (saved.epoch ?? 0) && (handoff.savedAt ?? 0) > (saved.savedAt ?? 0))) {
+        saved = handoff
+      }
     }
 
     if (storageAvailable()) {
@@ -1501,6 +1519,22 @@ export async function setupOfficeManager(ctx, rawOptions = {}) {
       }
     }
     if (stopped || batch.closed) return
+
+    // A child whose outcome was never persisted (server restarted before the
+    // terminal state was written) would otherwise keep the batch open forever.
+    // Mark it unknown and let the normal close/fallback paths run.
+    for (const record of [...batch.children.values()]) {
+      if (stopped || batch.closed) return
+      if (record.reported) continue
+      if (record.status === "created" || record.status === "running") {
+        record.reported = true
+        record.status = "unknown"
+        record.report = "(The subagent finished while the Office Manager was offline and its outcome was not persisted.)"
+        batch.active.delete(record.id)
+        batch.queue.push(reportItem(record))
+        log(`batch ${batch.shortID}: ${record.agent} marked unknown (outcome never persisted)`)
+      }
+    }
 
     // Deliver a stored-but-undelivered conclusion without asking the analyst
     // again. parentHasDelivery prevents a duplicate if the prompt reached the
